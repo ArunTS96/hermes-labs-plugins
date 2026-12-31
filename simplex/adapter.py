@@ -249,7 +249,9 @@ class SimplexAdapter(BasePlatformAdapter):
 
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
     splits_long_messages = True  # send() splits, so cron hands over the full output instead of cutting it
-    SUPPORTS_MESSAGE_EDITING = False  # no edit_message: a streamed reply would leave a cut-off copy beside the final one
+    # Replies are not streamed: every edit is a message of its own on the network. edit_message serves the few
+    # updates of a status message.
+    SUPPORTS_MESSAGE_EDITING = False
     serial_receive_loop = True  # the WebSocket loop awaits each event before reading the next
 
     def __init__(self, config: PlatformConfig, **kwargs):
@@ -925,6 +927,25 @@ class SimplexAdapter(BasePlatformAdapter):
         # after some text arrived as partial: the caller then does not send that text again.
         parts += media_paths
         return await send_chunks(parts, deliver) if parts else SendResult(success=True)
+
+    async def edit_message(
+        self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
+        """Replace the text of a message the bot sent. An edit the daemon did not answer in time counts as made: the
+        caller would otherwise send the text as a new message."""
+        if not str(message_id).isdecimal() or not content:
+            return SendResult(success=False, error="SimpleX: nothing to edit")
+        if _json_text_len(content) > self.MAX_MESSAGE_LENGTH:  # the caller then sends it as new, which splits it
+            return SendResult(success=False, error="SimpleX: too long for one message")
+        body = json.dumps({"msgContent": {"type": "text", "text": content}, "mentions": {}})
+        try:
+            resp = await self._reply(
+                await self._start_command(f"/_update item {_target(chat_id)} {message_id} json {body}"), _SEND_REPLY_SECONDS)
+        except ConnectionError as e:
+            return SendResult(success=False, error=str(e), retryable=True)
+        result = _send_result(resp or {})
+        if result.success:
+            result.message_id = str(message_id)
+        return result
 
     async def list_channels(self) -> Optional[list[dict[str, Any]]]:
         """Enumerate contacts and allowed groups for the channel directory.
